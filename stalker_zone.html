@@ -1954,6 +1954,10 @@ function loadLocation(locId, keepPos = false) {
   if (!loc) return;
   state.loc = locId;
   clearWorld();
+  if (typeof BossMusic !== 'undefined') {
+    if (locId === 'pripyat_arena') BossMusic.start();
+    else BossMusic.stop();
+  }
 
   scene.background = new THREE.Color(loc.fog);
   scene.fog = new THREE.FogExp2(loc.fog, loc.fogDensity * (settings.quality === 'low' ? 1.35 : 1.0));
@@ -3330,6 +3334,20 @@ function spawnEntity(def, spawnIdx = -1) {
     hostile = f.hostile; name = def.boss ? 'Главарь бандитов' : f.name;
   }
   mesh.position.set(def.x, y, def.z);
+  if (!isMutant && !hostile) {
+    // Face outward away from nearest building/base center
+    const curLoc = CONFIG.LOCATIONS[state.loc];
+    if (curLoc && curLoc.buildings && curLoc.buildings.length > 0) {
+      let bestB = curLoc.buildings[0], bestD = Infinity;
+      for (const b of curLoc.buildings) {
+        const d = Math.hypot(def.x - b.x, def.z - b.z);
+        if (d < bestD) { bestD = d; bestB = b; }
+      }
+      mesh.rotation.y = Math.atan2(def.x - bestB.x, def.z - bestB.z);
+    } else {
+      mesh.rotation.y = Math.PI;
+    }
+  }
   mesh.traverse(obj => { if (obj.isMesh) obj.userData.entityIdx = enemies.length; });
   worldGroup.add(mesh);
   enemies.push({
@@ -3563,6 +3581,7 @@ function killEntity(ent) {
     if (aliveBandits === 0) { state.clearedATP = true; toast('АТП зачищено!'); }
   }
   if (ent.kind === 'pseudogiant' && state.loc === 'pripyat_arena') {
+    if (typeof BossMusic !== 'undefined') BossMusic.stop();
     const py = terrainHeight(0, 0);
     const pMesh = new THREE.Mesh(new THREE.TorusGeometry(3.2, 0.22, 10, 28), new THREE.MeshBasicMaterial({ color: 0xffd455 }));
     pMesh.position.set(0, py + 3.0, 0);
@@ -5124,6 +5143,7 @@ function update(dt) {
           // 1. Half-HP Summon Phase (at <= 7500 HP, once!)
           if (!e.summoned && e.hp <= e.maxHp * 0.5) {
             e.summoned = true;
+            if (typeof BossMusic !== 'undefined') BossMusic.setEnraged(true);
             Sound.siren(); shakeAmount = 0.35;
             toast('БУРЕЛОМ ПРИЗЫВАЕТ СТАЮ: 3 кабана и 5 зомби!');
             const _mpExtra = (window.MP && MP.active) ? Math.max(0, MP.playerCount() - 1) : 0;
@@ -5907,7 +5927,7 @@ const MP = {
         av.position.set(p.x || 0, _py, p.z || 0);
         av.userData.inited = true;
       }
-      av.rotation.y = p.yaw || 0;
+      av.rotation.y = (p.yaw || 0) + Math.PI;
       av.userData.body.rotation.x = p.downed ? Math.PI / 2 : 0;
       av.userData.body.position.y = p.downed ? 0.42 : 0;
 
@@ -6178,6 +6198,197 @@ document.getElementById('mp-hud-ff').addEventListener('change', (e) => {
 document.getElementById('mp-ff-toggle').addEventListener('change', (e) => {
   if (MP.isHost) MP.send({ type: 'ff', enabled: !!e.target.checked });
 });
+
+
+/* =====================================================================
+   BOSS FIGHT MASHUP MUSIC (Calm Intro -> A: DOOM Drop -> A+B: Rage)
+   ===================================================================== */
+const BossMusic = {
+  playing: false,
+  timer: null,
+  step: 0,
+  enraged: false,
+  masterGain: null,
+  comp: null,
+  distA: null,
+  distB: null,
+  noiseBuf: null,
+
+  makeDist(amt) {
+    const n = 512, c = new Float32Array(n), deg = Math.PI / 180;
+    for (let i = 0; i < n; i++) {
+      const x = (i * 2) / n - 1;
+      c[i] = ((3 + amt) * x * 20 * deg) / (Math.PI + amt * Math.abs(x));
+    }
+    return c;
+  },
+
+  start() {
+    if (this.playing) return;
+    if (typeof Sound === 'undefined' || !Sound.ctx) {
+      if (typeof Sound !== 'undefined' && Sound.init) Sound.init();
+    }
+    const ctx = Sound && Sound.ctx;
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+
+    this.playing = true;
+    this.step = 0;
+    this.enraged = false;
+
+    this.masterGain = ctx.createGain();
+    this.masterGain.gain.setValueAtTime(0.01, ctx.currentTime);
+    this.masterGain.gain.linearRampToValueAtTime(0.45, ctx.currentTime + 1.0);
+    this.comp = ctx.createDynamicsCompressor();
+    this.comp.threshold.value = -13; this.comp.knee.value = 6; this.comp.ratio.value = 9;
+    this.comp.attack.value = 0.004; this.comp.release.value = 0.1;
+    this.comp.connect(this.masterGain);
+    this.masterGain.connect(ctx.destination);
+
+    this.distA = this.makeDist(320);
+    this.distB = this.makeDist(140);
+    const len = Math.floor(ctx.sampleRate * 0.45);
+    this.noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = this.noiseBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+
+    const doomRiff = [55, 55, 0, 55,  65.41, 0, 55, 0,  49, 0, 55, 0,  43.65, 55, 0, 0];
+    const reeseRiff = [36.71, 0, 0, 0,  43.65, 0, 0, 0,  32.70, 0, 0, 0,  41.20, 0, 36.71, 0];
+
+    const tick = () => {
+      if (!this.playing) return;
+      const now = ctx.currentTime, s = this.step;
+
+      // Calm eerie dark ambient intro
+      if (s < 32) {
+        if (s % 16 === 0) this.playPad(ctx, now, s === 0 ? 73.42 : 65.41, 3.1);
+        if (s % 8 === 0) this.playPluck(ctx, now, [293.66, 261.63, 233.08, 220.0][(s / 8) % 4]);
+        if (s >= 20 && s % 4 === 0) this.playDeepKick(ctx, now, 0.55);
+        if (s === 24) this.playRiser(ctx, now, 1.5);
+        this.step++;
+        this.timer = setTimeout(tick, 200);
+        return;
+      }
+
+      const b = s - 32, idx = b % 16;
+      const beatLen = this.enraged ? 104 : 118;
+
+      // Variant A: Heavy DOOM / Metal-Industrial Chug (always active on drop & rage)
+      const f = doomRiff[idx];
+      if (f > 0) this.playDoomChug(ctx, now, f, this.enraged ? 0.22 : 0.26);
+
+      // Variant B layer added in RAGE phase (<=50% HP): Colossal Reese sub-bass + horror brass horns!
+      if (this.enraged) {
+        const rf = reeseRiff[idx];
+        if (rf > 0) this.playReeseBass(ctx, now, rf, 0.52);
+        if (idx === 0 || idx === 10) this.playBrassStab(ctx, now, idx === 0 ? 73.42 : 87.31, 0.8);
+      } else if (idx === 0 && b % 32 === 0) {
+        this.playBrassStab(ctx, now, 110, 0.65);
+      }
+
+      if (idx === 0 || idx === 6 || idx === 10 || (this.enraged && idx % 2 === 0)) {
+        this.playDeepKick(ctx, now, this.enraged ? 1.1 : 1.0);
+      }
+      if (idx === 4 || idx === 12) this.playWideSnare(ctx, now, this.enraged ? 0.92 : 0.85);
+
+      this.step++;
+      this.timer = setTimeout(tick, beatLen);
+    };
+    tick();
+  },
+
+  setEnraged(flag) { this.enraged = !!flag; },
+
+  stop() {
+    this.playing = false;
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    if (this.masterGain && Sound && Sound.ctx) {
+      try {
+        const now = Sound.ctx.currentTime;
+        this.masterGain.gain.cancelScheduledValues(now);
+        this.masterGain.gain.setValueAtTime(this.masterGain.gain.value, now);
+        this.masterGain.gain.linearRampToValueAtTime(0.0001, now + 0.8);
+      } catch (e) {}
+    }
+  },
+
+  playPad(ctx, t, freq, dur) {
+    const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    o1.type = 'sawtooth'; o1.frequency.setValueAtTime(freq, t);
+    o2.type = 'triangle'; o2.frequency.setValueAtTime(freq * 1.498, t);
+    f.type = 'lowpass'; f.frequency.setValueAtTime(340, t);
+    g.gain.setValueAtTime(0.001, t); g.gain.linearRampToValueAtTime(0.24, t + 0.6); g.gain.linearRampToValueAtTime(0.001, t + dur);
+    o1.connect(f); o2.connect(f); f.connect(g); g.connect(this.comp);
+    o1.start(t); o2.start(t); o1.stop(t + dur + 0.05); o2.stop(t + dur + 0.05);
+  },
+
+  playPluck(ctx, t, freq) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = 'triangle'; o.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(0.2, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.85);
+    o.connect(g); g.connect(this.comp); o.start(t); o.stop(t + 0.9);
+  },
+
+  playRiser(ctx, t, dur) {
+    const o = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(75, t); o.frequency.exponentialRampToValueAtTime(520, t + dur);
+    f.type = 'lowpass'; f.frequency.setValueAtTime(300, t); f.frequency.exponentialRampToValueAtTime(2200, t + dur);
+    g.gain.setValueAtTime(0.02, t); g.gain.linearRampToValueAtTime(0.4, t + dur - 0.04); g.gain.linearRampToValueAtTime(0.001, t + dur);
+    o.connect(f); f.connect(g); g.connect(this.comp); o.start(t); o.stop(t + dur + 0.05);
+  },
+
+  playDeepKick(ctx, t, amp) {
+    const o = ctx.createOscillator(), lp = ctx.createBiquadFilter(), g = ctx.createGain();
+    o.type = 'sine'; o.frequency.setValueAtTime(118, t); o.frequency.exponentialRampToValueAtTime(38, t + 0.16);
+    lp.type = 'lowpass'; lp.frequency.value = 180;
+    g.gain.setValueAtTime(0.95 * amp, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+    o.connect(lp); lp.connect(g); g.connect(this.comp); o.start(t); o.stop(t + 0.26);
+  },
+
+  playWideSnare(ctx, t, amp) {
+    const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    s.buffer = this.noiseBuf; f.type = 'lowpass'; f.frequency.setValueAtTime(2400, t); f.frequency.exponentialRampToValueAtTime(450, t + 0.18);
+    g.gain.setValueAtTime(0.58 * amp, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+    s.connect(f); f.connect(g); g.connect(this.comp); s.start(t);
+  },
+
+  playDoomChug(ctx, t, root, dur) {
+    const sh = ctx.createWaveShaper(), lp = ctx.createBiquadFilter(), g = ctx.createGain();
+    sh.curve = this.distA; sh.oversample = '2x';
+    lp.type = 'lowpass'; lp.frequency.setValueAtTime(this.enraged ? 1850 : 1250, t); lp.Q.value = 1.8;
+    g.gain.setValueAtTime(0.42, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    sh.connect(lp); lp.connect(g); g.connect(this.comp);
+    [root, root * 1.498, root * 2].forEach((fr, i) => {
+      const o = ctx.createOscillator();
+      o.type = 'sawtooth'; o.frequency.setValueAtTime(fr * (i % 2 ? 0.996 : 1.004), t);
+      o.connect(sh); o.start(t); o.stop(t + dur + 0.03);
+    });
+  },
+
+  playReeseBass(ctx, t, freq, dur) {
+    const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), sub = ctx.createOscillator();
+    const sh = ctx.createWaveShaper(), lp = ctx.createBiquadFilter(), g = ctx.createGain();
+    o1.type = 'sawtooth'; o2.type = 'sawtooth'; sub.type = 'sine';
+    o1.frequency.setValueAtTime(freq * 0.992, t); o2.frequency.setValueAtTime(freq * 1.008, t); sub.frequency.setValueAtTime(freq, t);
+    sh.curve = this.distB;
+    lp.type = 'lowpass'; lp.frequency.setValueAtTime(780, t); lp.frequency.exponentialRampToValueAtTime(160, t + dur); lp.Q.value = 3.2;
+    g.gain.setValueAtTime(0.02, t); g.gain.linearRampToValueAtTime(0.55, t + 0.04); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o1.connect(sh); o2.connect(sh); sh.connect(lp); lp.connect(g); sub.connect(g); g.connect(this.comp);
+    o1.start(t); o2.start(t); sub.start(t);
+    o1.stop(t + dur + 0.04); o2.stop(t + dur + 0.04); sub.stop(t + dur + 0.04);
+  },
+
+  playBrassStab(ctx, t, freq, dur) {
+    const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    o1.type = 'sawtooth'; o2.type = 'sawtooth';
+    o1.frequency.setValueAtTime(freq, t); o2.frequency.setValueAtTime(freq * 1.498, t);
+    f.type = 'lowpass'; f.frequency.setValueAtTime(this.enraged ? 1400 : 950, t); f.frequency.exponentialRampToValueAtTime(280, t + dur);
+    g.gain.setValueAtTime(0.01, t); g.gain.linearRampToValueAtTime(0.28, t + 0.05); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o1.connect(f); o2.connect(f); f.connect(g); g.connect(this.comp);
+    o1.start(t); o2.start(t); o1.stop(t + dur + 0.04); o2.stop(t + dur + 0.04);
+  }
+};
+window.BossMusic = BossMusic;
 
 </script>
 
