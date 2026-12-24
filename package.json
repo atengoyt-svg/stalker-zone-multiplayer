@@ -1,0 +1,12 @@
+{
+  "name": "stalker-zone-multiplayer",
+  "version": "1.0.0",
+  "description": "WebSocket multiplayer server for S.T.A.L.K.E.R.: Тень Зоны (2-6 players)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

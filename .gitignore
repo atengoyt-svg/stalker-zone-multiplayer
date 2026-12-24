@@ -1,0 +1,11 @@
+node_modules/
+*.zip
+*.tar.gz
+*.rar
+*.7z
+*.log
+npm-debug.log*
+.env
+.env.*
+.DS_Store
+Thumbs.db
