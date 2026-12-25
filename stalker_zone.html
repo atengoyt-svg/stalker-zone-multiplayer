@@ -2778,7 +2778,7 @@ function loadLocation(locId, keepPos = false) {
     if (!deadList.includes(idx)) spawnEntity(e, idx);
   });
   // Multiplayer scaling: +35% extra enemies per additional player in squad
-  if (window.MP && MP.active && MP.playerCount() > 1 && loc.enemies.length > 0 && !loc.bossArena) {
+  if (window.MP && MP.active && MP.isHost && MP.playerCount() > 1 && loc.enemies.length > 0 && !loc.bossArena) {
     const extraRatio = 0.35 * (MP.playerCount() - 1);
     const extraCount = Math.round(loc.enemies.length * extraRatio);
     for (let i = 0; i < extraCount; i++) {
@@ -3544,7 +3544,11 @@ function performRaycastShot(w, dmgMult) {
       Sound.hit(zone > 1.5);
       showHitmarker(zone > 1.5);
       spawnParticles(h.point, 0xaa1a14, 6);
-      if (ent.hp <= 0) killEntity(ent);
+      if (window.MP && MP.active && !MP.isHost) {
+        const _hi = (typeof ent.syncIdx === 'number') ? ent.syncIdx : enemies.indexOf(ent);
+        if (_hi !== -1) MP.send({ type: 'enemy_hit', loc: state.loc, idx: _hi, dmg });
+        if (ent.hp <= 0) { ent.alive = false; ent.mesh.rotation.x = Math.PI / 2; ent.mesh.position.y = terrainHeight(ent.x, ent.z) + 0.25; }
+      } else if (ent.hp <= 0) killEntity(ent);
     }
   } else {
     spawnParticles(endPt, 0xd8c89e, 3);
@@ -3561,7 +3565,12 @@ function performRaycastShot(w, dmgMult) {
 }
 
 function killEntity(ent) {
+  if (!ent.alive) return;
   ent.alive = false;
+  if (window.MP && MP.active && MP.isHost) {
+    const _ki = enemies.indexOf(ent);
+    if (_ki !== -1) MP.send({ type: 'enemy_kill', loc: state.loc, idx: _ki });
+  }
   if (ent.spawnIdx !== undefined && ent.spawnIdx >= 0) {
     if (!state.deadEnemies) state.deadEnemies = {};
     if (!state.deadEnemies[state.loc]) state.deadEnemies[state.loc] = [];
@@ -5110,6 +5119,7 @@ function update(dt) {
         e.mesh.userData.bodyMat.opacity = d < 9 ? 0.92 : 0.22;
       }
       if (!e.hostile) continue;
+      if (window.MP && MP.active && !MP.isHost) continue;
       const detectR = e.isMutant ? 26 : 36;
       if (d < detectR) {
         const ang = Math.atan2(px - e.x, pz - e.z);
@@ -5304,7 +5314,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (activeModal) return;
 
-  if (e.code === 'KeyE') handleInteract();
+  if (e.code === 'KeyE') { if (window.MP && MP.active && MP.tryReviveNearest()) return; handleInteract(); }
   if (e.code === 'KeyR') startReload();
   if (e.code === 'KeyQ') throwBolt();
   if (e.code === 'KeyX') dropPile();
@@ -5674,7 +5684,15 @@ const MP = {
       loadLocation(state.loc, false);
       return;
     }
+    if (msg.type === 'enemy_kill' && !this.isHost && msg.loc === state.loc) {
+      const e = (enemies[msg.idx] && (typeof enemies[msg.idx].syncIdx !== 'number' || enemies[msg.idx].syncIdx === msg.idx))
+        ? enemies[msg.idx]
+        : enemies.find(en => en && en.syncIdx === msg.idx);
+      if (e && e.alive) { e.alive = false; worldGroup.remove(e.mesh); }
+      return;
+    }
     if (msg.type === 'enemy_hit' && this.isHost) {
+      if (msg.loc && msg.loc !== state.loc) return;
       const e = enemies[msg.idx];
       if (e && e.alive) {
         e.hp -= (msg.dmg || 0);
@@ -5696,19 +5714,47 @@ const MP = {
       return;
     }
     if (msg.type === 'enemy_sync' && !this.isHost) {
+      if (msg.loc && msg.loc !== state.loc) return;
       for (const s of (msg.list || [])) {
-        const e = enemies[s.i];
-        if (!e) continue;
+        let e = enemies[s.i] && (typeof enemies[s.i].syncIdx !== 'number' || enemies[s.i].syncIdx === s.i)
+          ? enemies[s.i]
+          : enemies.find(en => en && en.syncIdx === s.i);
+        if (!e) {
+          if (s.a && s.k && (CONFIG.MUTANTS[s.k] || CONFIG.FACTIONS[s.k])) {
+            spawnEntity({ kind: s.k, x: s.x, z: s.z, weapon: s.w || null, boss: !!s.b }, s.i);
+            e = enemies[enemies.length - 1];
+            if (e) e.syncIdx = s.i;
+          } else {
+            continue;
+          }
+        }
         if (!s.a && e.alive) {
           e.alive = false;
           worldGroup.remove(e.mesh);
-        } else if (s.a && e.alive) {
+        } else if (s.a) {
+          if (!e.alive) {
+            e.alive = true;
+            e.mesh.rotation.x = 0;
+            if (!e.mesh.parent) worldGroup.add(e.mesh);
+          }
+          e.mesh.visible = true;
+          const prevX = e.x, prevZ = e.z;
           e.x += (s.x - e.x) * 0.55;
           e.z += (s.z - e.z) * 0.55;
           e.hp = s.hp;
+          if (s.m) e.maxHp = s.m;
           e.y = terrainHeight(e.x, e.z);
           e.mesh.position.set(e.x, e.y, e.z);
           if (typeof s.ry === 'number') e.mesh.rotation.y = s.ry;
+          const moved = Math.hypot(e.x - prevX, e.z - prevZ);
+          if (moved > 0.02) {
+            e.phase = (e.phase || 0) + moved * 1.4;
+            if (e.mesh.userData && e.mesh.userData.legs) {
+              e.mesh.userData.legs.forEach((lg, idx) => {
+                lg.rotation.x = Math.sin(e.phase + (idx % 2 === 0 ? 0 : Math.PI)) * 0.55;
+              });
+            }
+          }
         }
       }
       return;
@@ -5823,7 +5869,7 @@ const MP = {
     for (const id of Object.keys(this.players)) {
       const p = this.players[id];
       if (id === this.myId || !p.downed) continue;
-      if (Math.hypot(p.x - camera.position.x, p.z - camera.position.z) < 4.5) {
+      if (Math.hypot(p.x - camera.position.x, p.z - camera.position.z) < 5.5) {
         if (medCount <= 0) {
           toast('Нужна аптечка, чтобы поднять союзника!');
           return true;
@@ -5900,13 +5946,14 @@ const MP = {
       this.enemySyncTick = (this.enemySyncTick || 0) + 1;
       if (this.isHost && this.enemySyncTick % 2 === 0) {
         const list = enemies.map((e, i) => ({
-          i, a: e.alive ? 1 : 0,
+          i, a: e.alive ? 1 : 0, k: e.kind,
+          w: e.weapon || '', b: e.boss ? 1 : 0,
           x: Math.round(e.x * 10) / 10,
           z: Math.round(e.z * 10) / 10,
           ry: Math.round((e.mesh.rotation.y || 0) * 100) / 100,
-          hp: Math.round(e.hp)
+          hp: Math.round(e.hp), m: Math.round(e.maxHp || e.hp)
         }));
-        this.send({ type: 'enemy_sync', list });
+        this.send({ type: 'enemy_sync', loc: state.loc, list });
       }
     }
 

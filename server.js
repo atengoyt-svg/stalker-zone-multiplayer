@@ -187,7 +187,7 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    if (msg.type === 'enemy_hit' || msg.type === 'artifact_take') {
+    if (msg.type === 'enemy_hit' || msg.type === 'enemy_kill' || msg.type === 'artifact_take') {
       broadcast(myRoom, msg, myId);
       return;
     }
